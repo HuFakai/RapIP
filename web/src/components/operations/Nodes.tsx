@@ -453,6 +453,14 @@ export function Nodes({ notify }: { notify: (v: string) => void }) {
                   <small>
                     <AccountLabel id={n.account_id} />
                   </small>
+                  {!!n.duplicate_account_ids?.length && (
+                    <small className="node-quality-hint">
+                      同出口：
+                      {n.duplicate_account_ids.map((id) => (
+                        <AccountLabel key={id} id={id} />
+                      ))}
+                    </small>
+                  )}
                 </td>
                 {has("group") && (
                   <td className="node-resource-group">

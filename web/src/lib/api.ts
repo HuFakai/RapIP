@@ -168,6 +168,7 @@ export interface Paged<T> {
   page_size: number;
 }
 export interface NodeData {
+  duplicate_account_ids?: string[];
   replacement_error?: string;
   replacement_status?: {
     id: string;
@@ -233,6 +234,8 @@ export interface Stats {
   reserved_count: number;
   probe_enabled: boolean;
   total_ips: number;
+  unique_ips?: number;
+  readiness_reason?: string;
   fresh_count: number;
   in_use_count: number;
   draining_count: number;

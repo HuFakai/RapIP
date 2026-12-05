@@ -197,7 +197,7 @@ def create_app(config: Config | None = None, gateway: Gateway | None = None, lif
                 await gateway.stop()
 
     app = FastAPI(
-        title="RapIP", version="0.2.16", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
+        title="RapIP", version="0.2.17", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
     )
     app.state.gateway = gateway
 
@@ -253,9 +253,10 @@ def create_app(config: Config | None = None, gateway: Gateway | None = None, lif
 
     @app.get(prefix + "/health/ready", dependencies=[Depends(auth)])
     async def ready():
+        ready = gateway.is_ready()
         return JSONResponse(
-            {"ready": gateway.ready and not gateway.storage_failed},
-            status_code=200 if gateway.ready and not gateway.storage_failed else 503,
+            {"ready": ready},
+            status_code=200 if ready else 503,
         )
 
     @app.post(prefix + "/auth/login")
@@ -401,11 +402,16 @@ def create_app(config: Config | None = None, gateway: Gateway | None = None, lif
             )
         ]
         latest_jobs = {}
+        accounts_by_ip = {}
+        for node in gateway.nodes.values():
+            if node.state != IPState.ARCHIVED:
+                accounts_by_ip.setdefault(node.ip, set()).add(node.account_id)
         for job in gateway.replacements.values():
             if job.node_id not in latest_jobs or job.created_at > latest_jobs[job.node_id].created_at:
                 latest_jobs[job.node_id] = job
         for row in rows:
             row["connections"] = gateway._count_node(row["id"])
+            row["duplicate_account_ids"] = sorted(accounts_by_ip[row["ip"]] - {row["account_id"]})
             latest = latest_jobs.get(row["id"])
             row["replacement_status"] = (
                 {
@@ -735,7 +741,7 @@ def create_app(config: Config | None = None, gateway: Gateway | None = None, lif
                 "tunnel_idle_timeout": 0,
                 "session_expires": False,
                 "fault_failover": "由质量组决定，默认关闭",
-                "version": "0.2.16",
+                "version": "0.2.17",
             },
         }
 

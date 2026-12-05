@@ -1777,7 +1777,7 @@ export default function App() {
         <aside className="sidebar">
           <div className="sidebar-brand">
             <Brand />
-            <span className="version-tag">v0.2.16</span>
+            <span className="version-tag">v0.2.17</span>
           </div>
           <div className="workspace-label">WORKSPACE</div>
           <nav aria-label="主导航">
@@ -1838,7 +1838,7 @@ export default function App() {
                   ? "连接中断"
                   : statsQuery.data?.ready
                     ? "服务正常"
-                    : "等待就绪"}
+                    : statsQuery.data?.readiness_reason || "等待就绪"}
               </span>
               <span className="topbar-divider" />
               <span className="mono">

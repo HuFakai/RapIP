@@ -75,7 +75,7 @@ export function Overview({
     {
       name: "可分配库存",
       value: s?.fresh_count,
-      detail: `总资源 ${s?.total_ips ?? "—"} · 隔离 ${s?.quarantined_count ?? "—"}`,
+      detail: `独立出口 ${s?.unique_ips ?? s?.total_ips ?? "—"} · 资源记录 ${s?.total_ips ?? "—"}`,
       icon: Layers3,
       page: "nodes",
       filters: { state: "FRESH" },

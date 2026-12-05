@@ -73,6 +73,7 @@ class Gateway:
         self.storage_failed = False
         self.stopping = False
         self.ready = False
+        self.inspector_errors: set[str] = set()
         self.started_at = time.time()
         self.bytes_up = self.bytes_down = 0
         self.observer = Observability(config.data_dir)
@@ -218,7 +219,8 @@ class Gateway:
         def done(finished):
             self.tasks.discard(finished)
             if not finished.cancelled() and finished.exception():
-                log.error("Background task %s failed: %s", name, type(finished.exception()).__name__)
+                error = finished.exception()
+                log.error("Background task %s failed: %s", name, getattr(error, "code", type(error).__name__))
                 if name in {"inspector", "replacement"}:
                     self.ready = False
 
@@ -359,11 +361,14 @@ class Gateway:
         return next((b for b in self.bindings.values() if b.slot == slot and not b.released), None)
 
     def active_limit(self) -> int:
-        total = sum(
-            n.state != IPState.ARCHIVED
-            and self.accounts.get(n.account_id) is not None
-            and self.accounts[n.account_id].enabled
-            for n in self.nodes.values()
+        total = len(
+            {
+                n.ip
+                for n in self.nodes.values()
+                if n.state != IPState.ARCHIVED
+                and self.accounts.get(n.account_id) is not None
+                and self.accounts[n.account_id].enabled
+            }
         )
         return self.settings.max_active_bindings or max(0, total - self.settings.min_spare_ips)
 
@@ -614,7 +619,7 @@ class Gateway:
         old = self.nodes.get(binding.node_id)
         # No await between reservation and commit: concurrent sessions cannot consume
         # the spare pool without funding the old exit's refill first.
-        if old and old.used and not reservation_id:
+        if old and old.state != IPState.ARCHIVED and old.used and not reservation_id:
             superseded = [
                 r
                 for r in self.rotation.requests.values()
@@ -671,7 +676,7 @@ class Gateway:
         self.lifecycle.keys[f"{binding.id}:{binding.generation}"] = request_chain
         if old:
             self.lifecycle.follow(old, binding)
-        retire = draining + ([old] if old else [])
+        retire = draining + ([old] if old and old.state != IPState.ARCHIVED else [])
         for previous in retire:
             if previous.state == IPState.RESERVED and not previous.used:
                 previous.binding_id = None
@@ -1136,13 +1141,20 @@ class Gateway:
         return candidates
 
     def collision(self, node):
-        return self.blacklist.get(node.ip, 0) > time.time() or any(
+        return bool(self.collision_reason(node))
+
+    def collision_reason(self, node):
+        if self.blacklist.get(node.ip, 0) > time.time():
+            return "IP 冷却中"
+        if any(
             n.id != node.id
             and n.ip == node.ip
             and n.state
             in {IPState.FRESH, IPState.RESERVED, IPState.IN_USE, IPState.DRAINING, IPState.REPLACING}
             for n in self.nodes.values()
-        )
+        ):
+            return "跨账号重复，已有资源占用此出口"
+        return ""
 
     async def _probe_candidates(self, ids: list[str]):
         grouped = {}
@@ -1152,7 +1164,18 @@ class Gateway:
                 grouped.setdefault(node.group_id, []).append(id)
         for group_id, members in grouped.items():
             if group_id not in self.quality.running and self.quality.groups.get(group_id, {}).get("enabled"):
-                await self.quality.run(group_id, members[:100])
+                try:
+                    await self.quality.run(group_id, members[:100])
+                except GatewayError as error:
+                    if error.code not in {
+                        "MEMBER_BUSY",
+                        "QUALITY_BUSY",
+                        "GROUP_DISABLED",
+                        "GROUP_CONFLICT",
+                        "NOT_FOUND",
+                    }:
+                        raise
+                    log.info("Skipped quality probe for changed group %s: %s", group_id, error.code)
         ids = [id for id in ids if self.nodes[id].group_id == "default"]
         if not self.config.probe_enabled:
             return
@@ -1184,30 +1207,14 @@ class Gateway:
                         or node.replacement_error
                     ):
                         return
-                    collision = self.blacklist.get(node.ip, 0) > time.time() or any(
-                        other.id != node.id
-                        and other.ip == node.ip
-                        and other.state
-                        in {
-                            IPState.FRESH,
-                            IPState.RESERVED,
-                            IPState.IN_USE,
-                            IPState.DRAINING,
-                            IPState.REPLACING,
-                        }
-                        for other in self.nodes.values()
-                    )
+                    collision = self.collision_reason(node)
                     node.checked_at = time.time()
                     node.latency_ms = round(elapsed_ms, 2)
                     if healthy:
                         node.last_success_at = time.time()
                     previous_state = node.state
                     node.state = IPState.FRESH if healthy and not collision else IPState.QUARANTINED
-                    node.reason = (
-                        "待分配"
-                        if node.state == IPState.FRESH
-                        else ("冷却或跨账号重复" if collision else "健康检查未通过")
-                    )
+                    node.reason = "待分配" if node.state == IPState.FRESH else (collision or "健康检查未通过")
                     dynamic_admission = node.binding_id in self.dynamic.pending
                     self.rotation.restore(node)
                     if previous_state != node.state and not dynamic_admission:
@@ -1316,12 +1323,14 @@ class Gateway:
         last_sync, last_probe = time.time(), time.time()
         while True:
             await asyncio.sleep(10)
-            await self.maintain()
-            await self.rotation.tick()
-            await self.quality.due()
+            if self.storage_failed:
+                return
+            await self._inspect("maintenance", self.maintain)
+            await self._inspect("rotation", self.rotation.tick)
+            await self._inspect("quality", self.quality.due)
             now = time.time()
             if now - last_sync >= self.settings.sync_interval:
-                await self.sync_all()
+                await self._inspect("supplier_sync", self.sync_all)
                 last_sync = now
             if now - last_probe >= self.settings.probe_interval:
                 ids = [
@@ -1329,8 +1338,25 @@ class Gateway:
                     for n in self.nodes.values()
                     if n.state in {IPState.FRESH, IPState.QUARANTINED} and not n.used
                 ]
-                await self._probe_candidates(ids)
+                await self._inspect("probes", lambda: self._probe_candidates(ids))
                 last_probe = now
+
+    async def _inspect(self, stage, action):
+        if self.storage_failed:
+            return
+        try:
+            await action()
+        except GatewayError as error:
+            self.inspector_errors.add(stage)
+            log.warning("Inspection %s failed: %s", stage, error.code)
+        except Exception as error:
+            self.inspector_errors.add(stage)
+            log.error("Inspection %s failed: %s", stage, type(error).__name__)
+        else:
+            self.inspector_errors.discard(stage)
+
+    def is_ready(self):
+        return self.ready and not self.storage_failed and not self.inspector_errors
 
     async def _replacement_loop(self):
         while True:
@@ -1781,6 +1807,7 @@ class Gateway:
             item["in_use"] += node.state == IPState.IN_USE
         return {
             "total_ips": len(nodes),
+            "unique_ips": len({n.ip for n in nodes}),
             "fresh_count": sum(self._fresh_eligible(n) for n in nodes),
             "in_use_count": counts[IPState.IN_USE],
             "reserved_count": counts[IPState.RESERVED],
@@ -1800,7 +1827,16 @@ class Gateway:
             "bytes_up": self.bytes_up,
             "bytes_down": self.bytes_down,
             "started_at": self.started_at,
-            "ready": self.ready and not self.storage_failed,
+            "ready": self.is_ready(),
+            "readiness_reason": (
+                "状态存储不可用"
+                if self.storage_failed
+                else "后台巡检异常，正在重试"
+                if self.inspector_errors
+                else ""
+                if self.ready
+                else "后台任务未就绪"
+            ),
             "probe_enabled": self.config.probe_enabled,
             "at": time.time(),
             "replacement_pending": sum(
