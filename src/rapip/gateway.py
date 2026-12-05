@@ -74,6 +74,12 @@ class Gateway:
         self.stopping = False
         self.ready = False
         self.inspector_errors: set[str] = set()
+        self.background_status: dict[str, dict] = {}
+        self.inventory_reviews: dict[str, dict] = {}
+        self.inventory_plans: dict[str, str] = {}
+        self.overlap_since: dict[str, float] = {}
+        self.preferred_accounts: dict[str, str] = {}
+        self.admission_without_replace: set[str] = set()
         self.started_at = time.time()
         self.bytes_up = self.bytes_down = 0
         self.observer = Observability(config.data_dir)
@@ -111,9 +117,14 @@ class Gateway:
             "removed_accounts",
             "supplier_usage",
             "retired_details",
+            "inventory_reviews",
+            "inventory_plans",
+            "overlap_since",
+            "preferred_accounts",
         ):
             if name in state:
                 setattr(self, name, state[name])
+        self.admission_without_replace = set(state.get("admission_without_replace", []))
         for key, value in state.get("settings", {}).items():
             if key == "probe_enabled":
                 self.config.probe_enabled = value
@@ -170,7 +181,6 @@ class Gateway:
                         self._retire(node, "重启后旧代次已排空")
             for binding in self.bindings.values():
                 if not binding.released:
-                    binding.last_detached = time.time()
                     binding.rotation = {}  # resume a full interval only after real successful connection
                     node = self.nodes.get(binding.node_id)
                     if (
@@ -178,6 +188,7 @@ class Gateway:
                         and node.state in {IPState.IN_USE, IPState.RESERVED}
                         and node.binding_id == binding.id
                     ):
+                        binding.last_detached = time.time()
                         binding.unavailable = ""
                     else:
                         binding.unavailable = "原出口不可用，等待核对或显式更换"
@@ -209,6 +220,13 @@ class Gateway:
             a.account_id: self.provider_factory(a, self.config.key(a), self.client) for a in accounts
         }
         for account in accounts:
+            provider = self.providers[account.account_id]
+            if isinstance(provider, Webshare):
+                provider.verified_plan_id = (
+                    account.plan_id
+                    or self.inventory_plans.get(account.account_id)
+                    or self.supplier_usage.get(account.account_id, {}).get("plan_id")
+                )
             self.account_locks.setdefault(account.account_id, asyncio.Lock())
             self.counters.setdefault(account.account_id, {"submitted": 0, "completed": 0, "redraws": 0})
 
@@ -257,6 +275,11 @@ class Gateway:
             "returning": self.returning,
             "workers": self.workers.snapshot(),
             "report_methods": self.report_methods,
+            "inventory_reviews": self.inventory_reviews,
+            "inventory_plans": self.inventory_plans,
+            "overlap_since": self.overlap_since,
+            "preferred_accounts": self.preferred_accounts,
+            "admission_without_replace": sorted(self.admission_without_replace),
             "rotation": self.rotation.snapshot(),
             "dynamic": self.dynamic.snapshot(),
             "quality": self.quality.snapshot(),
@@ -374,10 +397,16 @@ class Gateway:
 
     def _fresh(self, country: str | None, group_id="default") -> Node | None:
         now = time.time()
+        occupied = {
+            n.ip
+            for n in self.nodes.values()
+            if n.state in {IPState.RESERVED, IPState.IN_USE, IPState.DRAINING, IPState.REPLACING}
+        }
         candidates = [
             n
             for n in self.nodes.values()
             if self._fresh_eligible(n)
+            and n.ip not in occupied
             and n.group_id == group_id
             and not n.binding_id
             and self.accounts[n.account_id].enabled
@@ -569,6 +598,7 @@ class Gateway:
         country: str | None,
         reservation_id="",
         source="manual",
+        target_node_id=None,
     ):
         self.dynamic.reject_control(binding)
         generation_before_wait = binding.generation
@@ -597,7 +627,12 @@ class Gateway:
         )
         await self._persist()
         try:
-            node = await self._wait_node(country, False, binding.group_id)
+            if target_node_id:
+                node = self.nodes.get(target_node_id)
+                if not node or not self._recovery_candidate(node, binding, binding.group_id):
+                    raise GatewayError("VERSION_CONFLICT", "候选出口已变化，请重新预览")
+            else:
+                node = await self._wait_node(country, False, binding.group_id)
         except (GatewayError, TimeoutError) as error:
             self.lifecycle.add(
                 "request_failed",
@@ -750,6 +785,83 @@ class Gateway:
                     binding, new_session or binding.session, mode, binding.country, reservation_id, source
                 )
                 return self.public_binding(binding)
+
+    def _recovery_binding(self, binding_id):
+        binding = self.bindings.get(binding_id)
+        if not binding or binding.released:
+            raise GatewayError("NOT_FOUND", "工位不存在", 404)
+        old = self.nodes.get(binding.node_id)
+        if not old or old.state != IPState.ARCHIVED or not binding.unavailable:
+            raise GatewayError("VERSION_CONFLICT", "工位已恢复或状态已变化，请刷新")
+        self.dynamic.reject_control(binding)
+        return binding, old
+
+    def _recovery_candidate(self, node, binding, group):
+        return (
+            node.group_id == group
+            and (not binding.country or node.country == binding.country)
+            and self.quality.groups.get(binding.group_id, {}).get("enabled")
+            and self._fresh_eligible(node)
+            and not self.collision(node)
+        )
+
+    def recovery_preview(self, binding_id):
+        binding, old = self._recovery_binding(binding_id)
+        group = self.quality.groups.get(binding.group_id, {})
+        candidates = [
+            {
+                "id": n.id,
+                "ip": n.ip,
+                "country": n.country,
+                "account_id": n.account_id,
+                "checked_at": n.checked_at,
+            }
+            for n in self.nodes.values()
+            if self._recovery_candidate(n, binding, n.group_id)
+            and (n.group_id == binding.group_id or (n.group_id == "default" and not n.used))
+        ]
+        same_group = {n.id for n in self.nodes.values() if n.group_id == binding.group_id}
+        return {
+            "binding": self.public_binding(binding),
+            "old_ip": old.ip,
+            "removed_at": binding.last_detached,
+            "group_name": group.get("name", binding.group_id),
+            "policy": group.get("policy"),
+            "candidates": [n for n in candidates if n["id"] in same_group],
+            "transfer_candidates": [n for n in candidates if n["id"] not in same_group],
+        }
+
+    async def recover_exit(self, binding_id, expected, node_id, transfer=False):
+        binding, _ = self._recovery_binding(binding_id)
+        async with self.slot_locks.setdefault(binding.slot, asyncio.Lock()):
+            async with self.changed:
+                self._writable()
+                binding, _ = self._recovery_binding(binding_id)
+                if binding.generation != expected:
+                    raise GatewayError("VERSION_CONFLICT", "工位已变化，请重新预览")
+                node = self.nodes.get(node_id)
+                group = "default" if transfer else binding.group_id
+                if not node or not self._recovery_candidate(node, binding, group):
+                    raise GatewayError("VERSION_CONFLICT", "候选出口已变化，请重新预览")
+                if not transfer:
+                    await self._switch(
+                        binding,
+                        binding.session,
+                        "graceful",
+                        binding.country,
+                        source="recovery",
+                        target_node_id=node_id,
+                    )
+                    return self.public_binding(binding)
+                if binding.group_id == "default":
+                    raise GatewayError("GROUP_CONFLICT", "默认组无需移入资源")
+                self.quality.validate_members([node_id])
+                self.admission_without_replace.add(node_id)
+                self.quality._move(node, binding.group_id)
+                await self._persist()
+                self.changed.notify_all()
+            await self.quality.run(binding.group_id, [node_id], allow_replace=False)
+            return {"state": node.state, "reason": node.reason}
 
     async def release(
         self,
@@ -1005,6 +1117,22 @@ class Gateway:
                 await asyncio.sleep(0.35)
             await self.sync_account(account_id)
             await self.sync_usage(account_id)
+        unhealthy = [
+            self.account_health[a]["state"]
+            for a in self.accounts
+            if self.account_health.get(a, {}).get("state") in {"error", "review"}
+        ]
+        self.background_status["supplier_sync"] = {
+            "next_check": time.time() + self.settings.sync_interval,
+            "error_code": "INVENTORY_REVIEW"
+            if "review" in unhealthy
+            else "SUPPLIER_SYNC_FAILED"
+            if unhealthy
+            else "",
+            "last_success": self.background_status.get("supplier_sync", {}).get("last_success")
+            if unhealthy
+            else time.time(),
+        }
 
     async def sync_usage(self, account_id, force=False):
         async with self.usage_locks.setdefault(account_id, asyncio.Lock()):
@@ -1035,7 +1163,7 @@ class Gateway:
                 await self._persist()
             return public_usage(snapshot)
 
-    async def sync_account(self, account_id: str):
+    async def sync_account(self, account_id: str, confirmation=None):
         async with self.account_locks[account_id]:
             if account_id not in self.accounts:
                 return
@@ -1045,18 +1173,88 @@ class Gateway:
                 for job in self.replacements.values()
             ):
                 return
+            provider = self.providers[account_id]
             try:
-                rows = await self.providers[account_id].list_nodes()
-            except ProviderError as error:
+                plan_id = await provider.verify_inventory_plan() if isinstance(provider, Webshare) else None
+                rows = await provider.list_nodes(plan_id) if plan_id else await provider.list_nodes()
+                incoming = {row["proxy_address"] for row in rows}
+                for row in rows:
+                    if not row["proxy_address"] or not 1 <= int(row["port"]) <= 65535:
+                        raise ValueError("invalid inventory")
+                    if not all(isinstance(row[key], str) for key in ("username", "password")):
+                        raise ValueError("invalid inventory")
+            except (ProviderError, ValueError, KeyError, TypeError) as error:
                 self.account_health[account_id] = {
                     "state": "error",
-                    "message": str(error),
+                    "message": "供应商套餐已到期，续订后请重新同步"
+                    if isinstance(error, ProviderError) and error.status == 410
+                    else str(error)
+                    if isinstance(error, ProviderError)
+                    else "套餐标识变更或供应商清单格式异常",
                     "synced_at": time.time(),
                 }
-                self.event("error", "账号同步失败", account_id=account_id, status=error.status)
+                self.event(
+                    "error", "账号同步失败", account_id=account_id, status=getattr(error, "status", None)
+                )
+                if confirmation is not None:
+                    raise GatewayError("INVENTORY_CHANGED", "重新读取供应商清单失败，请稍后核对") from None
                 return
             async with self.changed:
                 self._writable()
+                if self.providers.get(account_id) is not provider:
+                    raise GatewayError("VERSION_CONFLICT", "账号配置已变化，请重新同步")
+                previous_plan = self.inventory_plans.get(account_id) or self.supplier_usage.get(
+                    account_id, {}
+                ).get("plan_id")
+                plan_changed = bool(previous_plan and plan_id and previous_plan != plan_id)
+                before = {
+                    n.ip
+                    for n in self.nodes.values()
+                    if n.account_id == account_id and n.state != IPState.ARCHIVED
+                }
+                missing = before - incoming
+                if confirmation is not None and (
+                    self.inventory_reviews.get(account_id) != confirmation
+                    or sorted(incoming) != confirmation["incoming_ips"]
+                    or sorted(missing) != confirmation["missing_ips"]
+                    or plan_id != confirmation.get("plan_id")
+                ):
+                    raise GatewayError("INVENTORY_CHANGED", "供应商套餐或清单已变化，请重新同步并查看")
+                # An empty list and an unusually large removal both require an explicit reread.
+                if confirmation is None and (
+                    plan_changed or (before and (not incoming or len(missing) * 2 >= len(before)))
+                ):
+                    review = self.inventory_reviews.get(account_id, {})
+                    self.inventory_reviews[account_id] = {
+                        "incoming_ips": sorted(incoming),
+                        "missing_ips": sorted(missing),
+                        "checked_at": time.time(),
+                        "plan_id": plan_id,
+                        "reason": f"供应商套餐变更（{previous_plan} → {plan_id}）"
+                        if plan_changed
+                        else "供应商返回空清单"
+                        if not incoming
+                        else "至少一半原出口从供应商清单消失",
+                    }
+                    if (
+                        review.get("plan_id") == plan_id
+                        and review.get("incoming_ips") == sorted(incoming)
+                        and review.get("missing_ips") == sorted(missing)
+                    ):
+                        self.inventory_reviews[account_id]["checked_at"] = review["checked_at"]
+                    self.account_health[account_id] = {
+                        "state": "review",
+                        "message": "库存变化待确认",
+                        "synced_at": time.time(),
+                    }
+                    await self._persist()
+                    return
+                self.inventory_reviews.pop(account_id, None)
+                if plan_id:
+                    self.inventory_plans[account_id] = plan_id
+                    provider.verified_plan_id = plan_id
+                if plan_changed:
+                    self.supplier_usage.pop(account_id, None)
                 candidates = self._ingest(account_id, rows)
                 self.account_health[account_id] = {
                     "state": "healthy",
@@ -1066,6 +1264,7 @@ class Gateway:
                 self.event("sync", "账号同步完成", account_id=account_id, count=len(rows))
                 await self._persist()
             await self._probe_candidates(candidates)
+            return {"updated": len(rows)}
 
     def _ingest(self, account_id: str, rows: list[dict]):
         by_ip = {
@@ -1131,6 +1330,16 @@ class Gateway:
                 if not binding.released and binding.node_id == node.id and binding.id in self.dynamic.pending:
                     node.state = IPState.QUARANTINED
                 elif not binding.released and binding.node_id == node.id:
+                    peers = self.shared_nodes(node)
+                    if any(
+                        peer.state in {IPState.IN_USE, IPState.RESERVED, IPState.DRAINING, IPState.REPLACING}
+                        for peer in peers
+                    ):
+                        binding.unavailable = "原出口已重新出现，但其他账号正在占用此出口"
+                        continue
+                    for peer in peers:
+                        if peer.state == IPState.FRESH:
+                            peer.state, peer.reason = IPState.QUARANTINED, "原出口恢复保留绑定"
                     node.state = IPState.RESERVED if binding.reserved else IPState.IN_USE
                     node.reason = "原出口重新出现，恢复保留绑定"
                     binding.unavailable = ""
@@ -1138,7 +1347,90 @@ class Gateway:
                 if not self.config.probe_enabled:
                     node.reason = "尚未验证（当前部署暂停主动测活）"
                 candidates.append(node.id)
+        self._inventory_overlaps(update=True)
         return candidates
+
+    def _inventory_overlaps(self, update=False):
+        inventories = {account: set() for account in self.accounts}
+        for node in self.nodes.values():
+            if node.state != IPState.ARCHIVED and node.account_id in inventories:
+                inventories[node.account_id].add(node.ip)
+        overlaps = []
+        accounts = sorted(inventories)
+        current = {}
+        for index, left in enumerate(accounts):
+            for right in accounts[index + 1 :]:
+                a, b = inventories[left], inventories[right]
+                shared = a & b
+                if not shared:
+                    continue
+                key = f"{left}:{right}"
+                first_seen = self.overlap_since.get(key) or time.time()
+                current[key] = first_seen
+                overlaps.append(
+                    {
+                        "accounts": [left, right],
+                        "count": len(shared),
+                        "ratio": len(shared) / len(a | b),
+                        "first_seen": first_seen,
+                        "identical": a == b,
+                    }
+                )
+        if update:
+            self.overlap_since = current
+        return overlaps
+
+    def shared_nodes(self, node):
+        return [
+            n
+            for n in self.nodes.values()
+            if n.ip == node.ip and n.account_id != node.account_id and n.state != IPState.ARCHIVED
+        ]
+
+    def replacement_conflicts(self, node):
+        shared = self.shared_nodes(node)
+        if shared and any(
+            n.binding_id
+            or n.state in {IPState.DRAINING, IPState.REPLACING}
+            or any(r["node_id"] == n.id for r in self.rotation.pending())
+            for n in shared
+        ):
+            raise GatewayError("BUDGET_BLOCKED", "同一出口在其他账号已有绑定或替换任务，请先核对")
+        return sorted({n.account_id for n in shared})
+
+    async def prefer_exit_account(self, node_id):
+        async with self.changed:
+            self._writable()
+            node = self.nodes.get(node_id)
+            if not node or node.state == IPState.ARCHIVED or not (shared := self.shared_nodes(node)):
+                raise GatewayError("NOT_FOUND", "没有可调整的跨账号冲突", 404)
+            family = [node, *shared]
+            if any(
+                n.state not in {IPState.FRESH, IPState.QUARANTINED}
+                or n.binding_id
+                or n.id in self.probing
+                or n.id in self.quality.busy
+                or any(r["node_id"] == n.id for r in self.rotation.pending())
+                for n in family
+            ):
+                raise GatewayError("NODE_BUSY", "出口已有绑定、检测或替换预留")
+            if node.used or node.replacement_error or node.reason == "供应商标记不可用":
+                raise GatewayError("NODE_BUSY", "目标账号的出口需先完成核对")
+            if (
+                not self.accounts[node.account_id].enabled
+                or self.account_health.get(node.account_id, {}).get("state") != "healthy"
+            ):
+                raise GatewayError("ACCOUNT_DISABLED", "目标账号需要正常同步")
+            self.preferred_accounts[node.ip] = node.account_id
+            self.admission_without_replace.add(node.id)
+            node.state, node.reason = IPState.QUARANTINED, "首选账号已保存，等待验证"
+            for member in shared:
+                member.state, member.reason = IPState.QUARANTINED, "同一出口已指定其他首选账号"
+            self.event("inventory", "已设置重复出口首选账号", account_id=node.account_id, ip=node.ip)
+            await self._persist()
+            self.changed.notify_all()
+        await self._probe_candidates([node.id], allow_replace=False)
+        return {"preferred_account_id": node.account_id, "state": node.state}
 
     def collision(self, node):
         return bool(self.collision_reason(node))
@@ -1154,9 +1446,16 @@ class Gateway:
             for n in self.nodes.values()
         ):
             return "跨账号重复，已有资源占用此出口"
+        preferred = self.preferred_accounts.get(node.ip)
+        if (
+            preferred
+            and preferred != node.account_id
+            and any(n.account_id == preferred for n in self.shared_nodes(node))
+        ):
+            return "同一出口已指定其他首选账号"
         return ""
 
-    async def _probe_candidates(self, ids: list[str]):
+    async def _probe_candidates(self, ids: list[str], allow_replace=True):
         grouped = {}
         for id in ids:
             node = self.nodes[id]
@@ -1165,7 +1464,10 @@ class Gateway:
         for group_id, members in grouped.items():
             if group_id not in self.quality.running and self.quality.groups.get(group_id, {}).get("enabled"):
                 try:
-                    await self.quality.run(group_id, members[:100])
+                    if allow_replace:
+                        await self.quality.run(group_id, members[:100])
+                    else:
+                        await self.quality.run(group_id, members[:100], allow_replace=False)
                 except GatewayError as error:
                     if error.code not in {
                         "MEMBER_BUSY",
@@ -1205,6 +1507,7 @@ class Gateway:
                         node.state not in {IPState.FRESH, IPState.QUARANTINED}
                         or node.used
                         or node.replacement_error
+                        or node.reason == "供应商标记不可用"
                     ):
                         return
                     collision = self.collision_reason(node)
@@ -1242,6 +1545,8 @@ class Gateway:
                         and not node.binding_id
                         and node.reason == "健康检查未通过"
                         and node.fail_count >= self.settings.max_fail_count
+                        and allow_replace
+                        and node.id not in self.admission_without_replace
                     ):
                         self._retire(node, "独立节点重复测活失败")
                         changed = True
@@ -1344,16 +1649,23 @@ class Gateway:
     async def _inspect(self, stage, action):
         if self.storage_failed:
             return
+        status = self.background_status.setdefault(stage, {})
         try:
             await action()
         except GatewayError as error:
+            status["error_code"] = error.code
             self.inspector_errors.add(stage)
             log.warning("Inspection %s failed: %s", stage, error.code)
         except Exception as error:
+            status["error_code"] = type(error).__name__
             self.inspector_errors.add(stage)
             log.error("Inspection %s failed: %s", stage, type(error).__name__)
         else:
+            if stage != "supplier_sync":
+                status.update(last_success=time.time(), error_code="")
             self.inspector_errors.discard(stage)
+        interval = {"supplier_sync": self.settings.sync_interval, "probes": self.settings.probe_interval}
+        status["next_check"] = time.time() + interval.get(stage, 10)
 
     def is_ready(self):
         return self.ready and not self.storage_failed and not self.inspector_errors
@@ -1369,13 +1681,28 @@ class Gateway:
             by_account = {}
             for job in sorted(jobs, key=lambda item: item.created_at):
                 by_account.setdefault(job.account_id, job)
-            await asyncio.gather(
+            results = await asyncio.gather(
                 *(
                     self.process_replacement(job.id)
                     for job in by_account.values()
                     if job.state in {"QUEUED", "PROCESSING", "RECONCILING"} and job.retry_at <= time.time()
-                )
+                ),
+                return_exceptions=True,
             )
+            status = self.background_status.setdefault("replacement", {})
+            if error := next((item for item in results if isinstance(item, Exception)), None):
+                status["error_code"] = getattr(error, "code", type(error).__name__)
+                # A POST may already have reached the provider. Persist the hold before retrying the executor.
+                async with self.changed:
+                    self._writable()
+                    for job in by_account.values():
+                        if job.state == "SUBMITTING":
+                            job.state, job.error = "UNCERTAIN", "提交结果待核对，已暂停重复提交"
+                            self.dynamic.fail(job, safe=False)
+                    await self._persist()
+            else:
+                status.update(last_success=time.time(), error_code="")
+            status["next_check"] = time.time() + 1.5
 
     async def process_replacement(self, job_id: str):
         job = self.replacements[job_id]
@@ -1610,7 +1937,7 @@ class Gateway:
                     if node.ip in after:
                         job.retry_at = time.time() + 5
                         return
-                    if len(candidates) != 1 or (in_place and before - after != {node.ip}):
+                    if len(candidates) != 1 or before - after != {node.ip}:
                         async with self.changed:
                             job.state, job.error = "UNCERTAIN", "列表差集无法唯一确定替换结果，请人工核对"
                             self.dynamic.fail(job, safe=False)
@@ -1758,6 +2085,13 @@ class Gateway:
                 )
         return {
             **asdict(binding),
+            "recoverable": bool(
+                not binding.released
+                and binding.unavailable
+                and node
+                and node.state == IPState.ARCHIVED
+                and binding.id not in self.dynamic.pending
+            ),
             "ip": node.ip if node and node.state in {IPState.RESERVED, IPState.IN_USE} else None,
             "account_id": node.account_id if node else None,
             "connections": sum(t["binding_id"] == binding.id for t in self.tunnels.values()),
@@ -1805,9 +2139,11 @@ class Gateway:
             item["total"] += 1
             item["fresh"] += self._fresh_eligible(node)
             item["in_use"] += node.state == IPState.IN_USE
+        account_counts = Counter(n.ip for n in self.nodes.values() if n.state != IPState.ARCHIVED)
         return {
             "total_ips": len(nodes),
             "unique_ips": len({n.ip for n in nodes}),
+            "inventory_overlap_count": len({n.ip for n in nodes if account_counts.get(n.ip, 0) > 1}),
             "fresh_count": sum(self._fresh_eligible(n) for n in nodes),
             "in_use_count": counts[IPState.IN_USE],
             "reserved_count": counts[IPState.RESERVED],
@@ -1859,12 +2195,14 @@ class Gateway:
             and self.accounts[node.account_id].enabled
             and self.account_health.get(node.account_id, {}).get("state") == "healthy"
             and not node.binding_id
+            and node.id not in self.quality.busy
             and not any(r["node_id"] == node.id for r in self.rotation.pending())
             and self.blacklist.get(node.ip, 0) <= time.time()
             and self.quality.eligible(node)
         )
 
     def public_accounts(self):
+        overlaps = self._inventory_overlaps()
         return [
             {
                 **asdict(account),
@@ -1883,6 +2221,9 @@ class Gateway:
                 "usage": self.counters[account.account_id],
                 "budget_source": "本地安全限制，独立于供应商套餐额度",
                 "supplier_usage": public_usage(self.supplier_usage.get(account.account_id)),
+                "verified_plan_id": self.inventory_plans.get(account.account_id),
+                "inventory_review": self.inventory_reviews.get(account.account_id),
+                "overlaps": [item for item in overlaps if account.account_id in item["accounts"]],
             }
             for account in self.accounts.values()
         ]

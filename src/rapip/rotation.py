@@ -183,11 +183,25 @@ class RotationManager:
             and (not group or r["group_id"] == group)
         ]
 
-    def budget(self, node, exclude="", job=None):
+    def budget(self, node, exclude="", job=None, manual=False):
         g = self.g
         account = g.accounts[node.account_id]
         if not account.enabled:
             raise GatewayError("BUDGET_BLOCKED", "账号已暂停，停止新的替换提交")
+        if node.account_id in g.inventory_reviews:
+            raise GatewayError("BUDGET_BLOCKED", "账号库存变化待核对")
+        provider = g.providers.get(node.account_id)
+        if hasattr(provider, "verified_plan_id") and (
+            not provider.verified_plan_id
+            or g.account_health.get(node.account_id, {}).get("state") != "healthy"
+        ):
+            raise GatewayError("BUDGET_BLOCKED", "套餐或库存清单尚未验证")
+        shared = g.replacement_conflicts(node)
+        record = self.ledger.get(exclude, {})
+        if shared and not (
+            manual or (job and job.cause == "manual_supplier") or record.get("kind") == "manual"
+        ):
+            raise GatewayError("BUDGET_BLOCKED", "跨账号共享出口，需在手动预检中核对影响")
         reserved = len(self.pending(account=node.account_id, exclude=exclude))
         if (
             account.replacement_budget is not None
@@ -198,6 +212,8 @@ class RotationManager:
                 f"账号本地预算不足（已提交 {g.counters[node.account_id]['submitted']} / {account.replacement_budget}，另有预留 {reserved}）",
             )
         usage = public_usage(g.supplier_usage.get(node.account_id))
+        if getattr(provider, "verified_plan_id", None) and usage.get("plan_id") != provider.verified_plan_id:
+            raise GatewayError("USAGE_UNKNOWN", "供应商余额与已验证套餐不一致")
         remaining = usage.get("replacement", {}).get("remaining")
         if usage.get("stale") or remaining is None:
             raise GatewayError("USAGE_UNKNOWN", "供应商更换余额缺失或过期，请先同步套餐")
@@ -218,7 +234,7 @@ class RotationManager:
             raise GatewayError("BUDGET_BLOCKED", reason)
 
     def reserve(self, node, kind, binding_id="", job=None):
-        self.budget(node, job=job)
+        self.budget(node, job=job, manual=kind == "manual")
         if any(r["node_id"] == node.id for r in self.pending()):
             raise GatewayError("NODE_BUSY", "该出口已有预留替换任务")
         policy = self.policy(node.group_id)
@@ -437,10 +453,14 @@ class RotationManager:
             raise GatewayError("INVALID_SELECTION", "IP 不能重复", 422)
         async with self.g.changed:
             items = []
+            ips = set()
             for node_id in body.node_ids:
                 node = self.g.nodes.get(node_id)
                 selection = self.validate_node(node, body)
-                self.budget(node)
+                if node.ip in ips:
+                    raise GatewayError("INVALID_SELECTION", "同一出口只能在一个账号中预检")
+                ips.add(node.ip)
+                self.budget(node, manual=True)
                 items.append(
                     {
                         "node_id": node.id,
@@ -449,6 +469,7 @@ class RotationManager:
                         "group_id": node.group_id,
                         "identity": self.identity(node),
                         "selection": selection,
+                        "shared_account_ids": self.g.replacement_conflicts(node),
                     }
                 )
         for item in items:
@@ -498,6 +519,8 @@ class RotationManager:
                 self.validate_node(node, body)
                 if self.identity(node) != item["identity"]:
                     raise GatewayError("VERSION_CONFLICT", "资源状态已变化，请重新预检")
+                if self.g.replacement_conflicts(node) != item.get("shared_account_ids", []):
+                    raise GatewayError("VERSION_CONFLICT", "共享账号范围已变化，请重新预检")
             created = []
             try:
                 for item in preview["items"]:

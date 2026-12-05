@@ -819,6 +819,7 @@ class QualityManager:
                             and group["auto_replace"]
                             and any_network_success
                             and allow_replace
+                            and node.id not in self.g.admission_without_replace
                         ):
                             reason = self.budget_reason(node)
                             if reason:

@@ -75,7 +75,7 @@ export function Overview({
     {
       name: "可分配库存",
       value: s?.fresh_count,
-      detail: `独立出口 ${s?.unique_ips ?? s?.total_ips ?? "—"} · 资源记录 ${s?.total_ips ?? "—"}`,
+      detail: `独立出口 ${s?.unique_ips ?? s?.total_ips ?? "—"} · 共享 ${s?.inventory_overlap_count ?? 0}`,
       icon: Layers3,
       page: "nodes",
       filters: { state: "FRESH" },
@@ -238,6 +238,14 @@ export function Overview({
     );
   return (
     <div className="ops-overview page-enter">
+      {!!s?.inventory_overlap_count && (
+        <p className="ops-warning">
+          发现 {s.inventory_overlap_count} 个跨账号共享出口 ·{" "}
+          <a className="ops-link" href="#nodes?conflicts=true&view=exits">
+            查看共享出口
+          </a>
+        </p>
+      )}
       <div className="ops-toolbar">
         <div className="ops-filter-row">
           <Scope

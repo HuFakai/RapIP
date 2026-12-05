@@ -239,6 +239,26 @@ export function Tasks() {
                     )}
                     {t.error ??
                       (t.state === "COMPLETED" ? "已完成" : "处理中，自动刷新")}
+                    {t.state === "UNCERTAIN" && (
+                      <small className="ops-warning">供应商结果待核对</small>
+                    )}
+                    {["QUEUED", "PROCESSING", "RECONCILING"].includes(
+                      t.state,
+                    ) && (
+                      <>
+                        {Date.now() / 1000 - (t.updated_at || t.created_at) >
+                          300 && (
+                          <small className="ops-warning">
+                            超过 5 分钟未推进
+                          </small>
+                        )}
+                        {!!t.retry_at && (
+                          <small>
+                            下次检查 <Time value={t.retry_at} />
+                          </small>
+                        )}
+                      </>
+                    )}
                   </td>
                 </tr>
               ))}

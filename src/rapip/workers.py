@@ -98,7 +98,7 @@ class Workers:
             if node.state not in {IPState.RESERVED, IPState.IN_USE}:
                 raise GatewayError("NODE_BUSY", "当前出口不可用，请核对绑定状态")
             return self.route(binding), False
-        if not g._fresh_eligible(node):
+        if not g._fresh_eligible(node) or g.collision(node):
             raise GatewayError("NODE_NOT_ELIGIBLE", "只能预留已通过准入的待分配 IP，请刷新资源池")
         active = sum(not b.released for b in g.bindings.values())
         spare = sum(g._fresh_eligible(n) for n in g.nodes.values())

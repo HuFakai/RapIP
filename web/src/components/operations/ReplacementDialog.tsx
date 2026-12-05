@@ -11,7 +11,12 @@ import type { AccountData } from "@/lib/api";
 interface Preview {
   id: string;
   expires_at: number;
-  items: { ip: string; account_id: string; supplier_preview_id: string }[];
+  items: {
+    ip: string;
+    account_id: string;
+    supplier_preview_id: string;
+    shared_account_ids?: string[];
+  }[];
 }
 export function ReplacementDialog({
   nodes,
@@ -224,6 +229,21 @@ export function ReplacementDialog({
         {preview && (
           <div className="replacement-preview">
             <b>预检通过 · 共 {preview.items.length} 个，一换一</b>
+            {preview.items
+              .filter((item) => item.shared_account_ids?.length)
+              .map((item) => (
+                <p key={item.ip} className="ops-warning">
+                  {item.ip} 同时出现在{" "}
+                  {item.shared_account_ids
+                    ?.map(
+                      (id) =>
+                        accounts.data?.items.find((a) => a.account_id === id)
+                          ?.name ?? id,
+                    )
+                    .join("、")}
+                  。确认供应商库存归属后再提交。
+                </p>
+              ))}
             <p>
               预检不修改代理列表。账号、绑定或资源状态变化后必须重新预检；有效至{" "}
               {new Date(preview.expires_at * 1000).toLocaleTimeString()}。

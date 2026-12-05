@@ -20,6 +20,7 @@ class ProviderError(Exception):
 class Webshare:
     def __init__(self, account: Account, key: str, session: aiohttp.ClientSession):
         self.account, self._key, self.session = account, key, session
+        self.verified_plan_id = account.plan_id
 
     async def request(self, method: str, path: str, **kwargs):
         url = path if path.startswith("https://") else f"https://proxy.webshare.io{path}"
@@ -52,10 +53,24 @@ class Webshare:
                 raise ProviderError(0, method == "POST") from None
 
     def plan(self) -> dict:
-        return {"plan_id": self.account.plan_id} if self.account.plan_id else {}
+        return {"plan_id": self.verified_plan_id} if self.verified_plan_id else {}
 
-    async def list_nodes(self) -> list[dict]:
-        params = {"mode": "direct", "page_size": 100, **self.plan()}
+    async def verify_inventory_plan(self):
+        params = {"plan_id": self.account.plan_id} if self.account.plan_id else {}
+        subscription = await self.request("GET", "/api/v2/subscription/", params=params)
+        plan_id = str(subscription["plan"])
+        if (
+            not plan_id.isascii()
+            or not plan_id.isdigit()
+            or (self.account.plan_id and self.account.plan_id != plan_id)
+        ):
+            raise ValueError("invalid supplier plan")
+        if subscription.get("end_date") and timestamp(subscription["end_date"]) <= datetime.now(timezone.utc):
+            raise ProviderError(410)
+        return plan_id
+
+    async def list_nodes(self, plan_id=None) -> list[dict]:
+        params = {"mode": "direct", "page_size": 100, **({"plan_id": plan_id} if plan_id else self.plan())}
         url, rows = "/api/v2/proxy/list/", []
         seen = set()
         while url:
@@ -69,7 +84,7 @@ class Webshare:
 
     async def usage(self):
         subscription = await self.request("GET", "/api/v2/subscription/", params=self.plan())
-        plan_id = self.account.plan_id or subscription["plan"]
+        plan_id = self.verified_plan_id or subscription["plan"]
         if not str(plan_id).isdigit():
             raise ValueError("invalid supplier plan")
         plan = await self.request("GET", f"/api/v2/subscription/plan/{plan_id}/")
@@ -110,7 +125,7 @@ class Webshare:
         )
 
     async def replacement_options(self):
-        plan_id = self.account.plan_id
+        plan_id = self.verified_plan_id
         if not plan_id:
             subscription = await self.request("GET", "/api/v2/subscription/")
             plan_id = subscription["plan"]

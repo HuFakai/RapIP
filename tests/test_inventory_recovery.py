@@ -1,6 +1,10 @@
+import asyncio
 from dataclasses import replace
 
+import pytest
+
 from rapip.models import GatewayError, IPState, Route
+from rapip.provider import ProviderError, Webshare
 
 HEADERS = {"Authorization": "Bearer test-api-token"}
 
@@ -76,3 +80,113 @@ async def test_explicit_rotate_from_removed_exit_spends_no_quota(gateway):
     assert binding.node_id != original.id and binding.session == "same"
     assert not binding.unavailable and not gateway.replacements and not gateway.rotation.pending()
     assert gateway.test_provider.calls == 0
+
+
+async def test_empty_inventory_requires_matching_confirmation(gateway):
+    binding, old, _ = await gateway.acquire(Route("admin", "keep", "01"))
+    original = gateway.test_provider.rows[:]
+    gateway.test_provider.rows = []
+    await gateway.sync_account("test")
+    review = gateway.inventory_reviews["test"]
+    assert old.state == IPState.IN_USE and len(review["missing_ips"]) == 6
+    gateway.test_provider.rows = original[:1]
+    with pytest.raises(GatewayError, match="清单已变化"):
+        await gateway.sync_account("test", confirmation=review)
+    assert old.state == IPState.IN_USE
+    gateway.test_provider.rows = []
+    await gateway.sync_account("test", confirmation=review)
+    assert old.state == IPState.ARCHIVED and binding.session == "keep"
+    assert not gateway.inventory_reviews and gateway.test_provider.calls == 0
+
+
+async def test_recovery_preview_rejects_candidate_claimed_by_another_worker(gateway, client):
+    binding, old, _ = await gateway.acquire(Route("admin", "keep", "01"))
+    gateway.test_provider.rows = [r for r in gateway.test_provider.rows if r["proxy_address"] != old.ip]
+    await gateway.sync_account("test")
+    path = f"/api/v1/bindings/{binding.id}/recovery"
+    preview = (await client.get(path, headers=HEADERS)).json()
+    assert preview["old_ip"] == old.ip
+    _, taken, _ = await gateway.acquire(Route("admin", "second", "02"))
+    with pytest.raises(GatewayError, match="候选出口已变化"):
+        await gateway.recover_exit(binding.id, binding.generation, taken.id)
+    candidate = next(n for n in preview["candidates"] if n["id"] != taken.id)
+    response = await client.post(
+        path,
+        headers={**HEADERS, "Idempotency-Key": "recover-test-1"},
+        json={"expected_generation": 1, "node_id": candidate["id"]},
+    )
+    assert response.status_code == 202
+    for _ in range(30):
+        if binding.generation == 2:
+            break
+        await asyncio.sleep(0.01)
+    assert binding.node_id == candidate["id"] and binding.session == "keep"
+    assert not gateway.replacements and gateway.test_provider.calls == 0
+
+
+@pytest.mark.parametrize("overlap", [0, 3, 6])
+async def test_inventory_views_count_distinct_exits(gateway, client, overlap):
+    gateway.accounts["second"] = replace(gateway.accounts["test"], account_id="second")
+    rows = [
+        dict(row, proxy_address=row["proxy_address"] if i < overlap else f"127.1.0.{i + 1}")
+        for i, row in enumerate(gateway.test_provider.rows)
+    ]
+    async with gateway.changed:
+        gateway._ingest("second", rows)
+    response = (await client.get("/api/v1/nodes?view=exits", headers=HEADERS)).json()
+    assert response["total"] == 12 - overlap
+    assert gateway.stats()["inventory_overlap_count"] == overlap
+    peers = gateway._inventory_overlaps()
+    assert len(peers) == bool(overlap)
+    if peers:
+        assert peers[0]["ratio"] == overlap / (12 - overlap)
+        assert peers[0]["identical"] == (overlap == 6)
+        assert peers[0]["first_seen"] == gateway.overlap_since["second:test"]
+
+
+async def test_expired_plan_is_never_used_to_read_replacement_inventory(gateway, monkeypatch):
+    provider = Webshare(gateway.accounts["test"], "fake", gateway.client)
+
+    async def request(method, path, **kwargs):
+        assert path == "/api/v2/subscription/"
+        return {"plan": 17, "end_date": "2000-01-01T00:00:00Z"}
+
+    monkeypatch.setattr(provider, "request", request)
+    with pytest.raises(ProviderError) as error:
+        await provider.verify_inventory_plan()
+    assert error.value.status == 410 and provider.verified_plan_id is None
+
+
+async def test_failed_recovery_transfer_never_enters_paid_replacement(gateway, monkeypatch):
+    node = next(iter(gateway.nodes.values()))
+    await gateway.quality.save_group(
+        "recover",
+        {
+            "name": "恢复测试",
+            "auto_replace": True,
+            "policy": {"samples": 1, "min_success": 1, "max_latency_ms": 500},
+        },
+        [node.id],
+        create=True,
+    )
+
+    async def evidence(node, policy):
+        return {"complete": True, "successes": 1, "max_latency_ms": 100, "exit_match": True}
+
+    monkeypatch.setattr(gateway.quality, "network_check", evidence)
+    await gateway.quality.run("recover")
+    binding, old, _ = await gateway.acquire(Route("admin", "keep", "01", group="recover"))
+    gateway.test_provider.rows = [r for r in gateway.test_provider.rows if r["proxy_address"] != old.ip]
+    await gateway.sync_account("test")
+    preview = gateway.recovery_preview(binding.id)
+    candidate = preview["transfer_candidates"][0]
+
+    async def slow(node, policy):
+        return {"complete": True, "successes": 1, "max_latency_ms": 1000, "exit_match": True}
+
+    monkeypatch.setattr(gateway.quality, "network_check", slow)
+    result = await gateway.recover_exit(binding.id, binding.generation, candidate["id"], transfer=True)
+    assert result["state"] == IPState.QUARANTINED
+    await gateway.quality.run("recover", [candidate["id"]])
+    assert binding.session == "keep" and binding.node_id == old.id
+    assert not gateway.replacements and gateway.test_provider.calls == 0

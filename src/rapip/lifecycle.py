@@ -138,4 +138,5 @@ class Lifecycle:
             signature = self.signature(job)
             if self.jobs.get(job.id) != signature:
                 self.jobs[job.id] = signature
+                job.updated_at = time.time()
                 self.job(job)

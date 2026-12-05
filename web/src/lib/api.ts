@@ -169,6 +169,7 @@ export interface Paged<T> {
 }
 export interface NodeData {
   duplicate_account_ids?: string[];
+  preferred_account_id?: string;
   replacement_error?: string;
   replacement_status?: {
     id: string;
@@ -206,6 +207,7 @@ export interface Generation {
   drain_until: number | null;
 }
 export interface BindingData {
+  recoverable?: boolean;
   dynamic_switch?: {
     status: string;
     job_id: string;
@@ -235,6 +237,7 @@ export interface Stats {
   probe_enabled: boolean;
   total_ips: number;
   unique_ips?: number;
+  inventory_overlap_count?: number;
   readiness_reason?: string;
   fresh_count: number;
   in_use_count: number;
@@ -257,6 +260,20 @@ export interface Stats {
   countries: Record<string, { total: number; fresh: number; in_use: number }>;
 }
 export interface AccountData {
+  verified_plan_id?: string;
+  overlaps?: {
+    accounts: string[];
+    count: number;
+    ratio: number;
+    first_seen: number;
+    identical: boolean;
+  }[];
+  inventory_review?: {
+    incoming_ips: string[];
+    missing_ips: string[];
+    checked_at: number;
+    reason: string;
+  };
   notes: string;
   supplier_usage: import("./quotas").SupplierUsage;
   account_id: string;
@@ -271,6 +288,8 @@ export interface AccountData {
   replacement_country: string;
 }
 export interface TaskData {
+  updated_at?: number;
+  retry_at?: number;
   id: string;
   kind: string;
   state: string;
@@ -288,6 +307,10 @@ export interface EventData {
   account_id?: string;
 }
 export interface SettingsData {
+  background_status?: Record<
+    string,
+    { last_success?: number; error_code?: string; next_check?: number }
+  >;
   values: Record<string, string | number | boolean>;
   source: string;
   deployment: {

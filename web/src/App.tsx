@@ -60,6 +60,7 @@ import { Button } from "./components/ui/button";
 import { Dialog } from "./components/ui/dialog";
 import { ConnectionDialog } from "./components/ConnectionDialog";
 import { Nodes } from "./components/operations/Nodes";
+import { RecoveryDialog } from "./components/operations/RecoveryDialog";
 import { Security } from "./components/operations/Security";
 import { GroupLabel, GroupNamesProvider } from "./components/operations/Common";
 import { Retention } from "./components/operations/Retention";
@@ -343,6 +344,7 @@ function BindingsPage({
   onConnect: () => void;
   notify: (message: string) => void;
 }) {
+  const [recovery, setRecovery] = useState<BindingData | null>(null);
   const [group, setGroup] = useState(
     new URLSearchParams(location.hash.split("?")[1]).get("group_id") ?? "",
   );
@@ -505,9 +507,12 @@ function BindingsPage({
                   variant="secondary"
                   size="sm"
                   disabled={item.status === "RESERVED" || !!item.dynamic_switch}
-                  onClick={() => onRotate(item)}
+                  onClick={() =>
+                    item.recoverable ? setRecovery(item) : onRotate(item)
+                  }
                 >
-                  <RefreshCw size={14} />换 IP
+                  <RefreshCw size={14} />
+                  {item.recoverable ? "恢复出口" : "换 IP"}
                 </Button>
                 <Button
                   variant="secondary"
@@ -600,6 +605,13 @@ function BindingsPage({
         total={query.data?.total ?? 0}
         setPage={setPage}
       />
+      {recovery && (
+        <RecoveryDialog
+          item={recovery}
+          close={() => setRecovery(null)}
+          notify={notify}
+        />
+      )}
     </section>
   );
 }
@@ -831,6 +843,74 @@ function AccountsPage({ notify }: { notify: (message: string) => void }) {
                   <span>备注</span>
                   {item.notes}
                 </p>
+              )}
+              {item.verified_plan_id && (
+                <p className="small muted">
+                  已验证套餐 <code>{item.verified_plan_id}</code>
+                </p>
+              )}
+              {item.overlaps?.map((overlap) => (
+                <p key={overlap.accounts.join(":")} className="ops-warning">
+                  与{" "}
+                  {overlap.accounts
+                    .filter((id) => id !== item.account_id)
+                    .map(
+                      (id) =>
+                        query.data?.items.find((a) => a.account_id === id)
+                          ?.name ?? id,
+                    )
+                    .join("、")}
+                  共享 {overlap.count} 个出口（并集的{" "}
+                  {Math.round(overlap.ratio * 100)}%） · 首次发现{" "}
+                  {date(overlap.first_seen)}
+                  {" · "}
+                  <a
+                    className="ops-link"
+                    href={`#nodes?account_id=${item.account_id}&conflicts=true&view=accounts`}
+                  >
+                    查看共享出口
+                  </a>
+                </p>
+              ))}
+              {item.inventory_review && (
+                <details className="quality-advanced">
+                  <summary>待核对 · {item.inventory_review.reason}</summary>
+                  <p>
+                    待归档（{item.inventory_review.missing_ips.length}） ·{" "}
+                    {item.inventory_review.missing_ips.join("、")}
+                  </p>
+                  <p>
+                    新清单（{item.inventory_review.incoming_ips.length}） ·{" "}
+                    {item.inventory_review.incoming_ips.join("、") || "空"}
+                  </p>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={!!syncing}
+                    onClick={async () => {
+                      if (
+                        !window.confirm(
+                          "重新读取供应商清单。清单一致时归档消失的出口并标记受影响工位。确认继续？",
+                        )
+                      )
+                        return;
+                      setSyncing(item.account_id);
+                      try {
+                        await operation(
+                          `/accounts/${item.account_id}/confirm-inventory`,
+                          { checked_at: item.inventory_review?.checked_at },
+                        );
+                        notify("供应商库存已核对");
+                      } catch (e) {
+                        notify((e as Error).message);
+                      } finally {
+                        setSyncing("");
+                      }
+                    }}
+                  >
+                    复查并应用清单
+                  </Button>
+                </details>
               )}
               <div className="account-metrics">
                 <div>
@@ -1583,6 +1663,38 @@ function SettingsPage({ notify }: { notify: (message: string) => void }) {
                     <strong>{query.data.deployment.fault_failover}</strong>
                   </div>
                 </div>
+                <div className="deployment-grid" aria-label="后台任务诊断">
+                  {Object.entries({
+                    maintenance: "网关巡检",
+                    supplier_sync: "账号同步",
+                    probes: "主动测活",
+                    replacement: "补货执行器",
+                    rotation: "轮换检查",
+                    quality: "质量检查",
+                  }).map(([key, label]) => {
+                    const status = query.data?.background_status?.[key];
+                    return (
+                      <div key={key}>
+                        <strong>{label}</strong>
+                        <span>
+                          最近成功{" "}
+                          {status?.last_success
+                            ? date(status.last_success)
+                            : "—"}
+                        </span>
+                        <span>
+                          下次检查{" "}
+                          {status?.next_check ? date(status.next_check) : "—"}
+                        </span>
+                        {status?.error_code && (
+                          <span className="ops-warning">
+                            {status.error_code}
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
                 <details className="quality-advanced">
                   <summary>高级监听信息</summary>
                   <p className="field-help">
@@ -1777,7 +1889,7 @@ export default function App() {
         <aside className="sidebar">
           <div className="sidebar-brand">
             <Brand />
-            <span className="version-tag">v0.2.17</span>
+            <span className="version-tag">v0.2.18</span>
           </div>
           <div className="workspace-label">WORKSPACE</div>
           <nav aria-label="主导航">

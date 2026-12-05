@@ -72,6 +72,16 @@ class Release(Model):
     expected_generation: int | None = Field(default=None, ge=1)
 
 
+class RecoverExit(Model):
+    expected_generation: int = Field(ge=1)
+    node_id: str = Field(pattern=r"^[a-zA-Z0-9]{1,64}$")
+    transfer: bool = False
+
+
+class InventoryConfirmation(Model):
+    checked_at: float
+
+
 class AccountInput(Model):
     notes: str = Field(default="", max_length=500)
     account_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9]{1,32}$")
@@ -197,7 +207,7 @@ def create_app(config: Config | None = None, gateway: Gateway | None = None, lif
                 await gateway.stop()
 
     app = FastAPI(
-        title="RapIP", version="0.2.17", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
+        title="RapIP", version="0.2.18", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
     )
     app.state.gateway = gateway
 
@@ -373,6 +383,8 @@ def create_app(config: Config | None = None, gateway: Gateway | None = None, lif
         q: str = "",
         group_id: str = "",
         quality: str = "",
+        view: Literal["accounts", "exits"] = "accounts",
+        conflicts: bool = False,
         sort: Literal[
             "ip", "latency_ms", "checked_at", "fail_count", "created_at", "state", "account_id"
         ] = "ip",
@@ -409,9 +421,24 @@ def create_app(config: Config | None = None, gateway: Gateway | None = None, lif
         for job in gateway.replacements.values():
             if job.node_id not in latest_jobs or job.created_at > latest_jobs[job.node_id].created_at:
                 latest_jobs[job.node_id] = job
+        if conflicts:
+            rows = [row for row in rows if len(accounts_by_ip[row["ip"]]) > 1]
+        if view == "exits":
+            best = {}
+            for row in rows:
+                rank = (
+                    row["state"] in {IPState.IN_USE, IPState.RESERVED, IPState.DRAINING},
+                    gateway._fresh_eligible(gateway.nodes[row["id"]]),
+                    row["account_id"] == gateway.preferred_accounts.get(row["ip"]),
+                    row["checked_at"] or 0,
+                )
+                if row["ip"] not in best or rank > best[row["ip"]][0]:
+                    best[row["ip"]] = (rank, row)
+            rows = [row for _, row in best.values()]
         for row in rows:
             row["connections"] = gateway._count_node(row["id"])
             row["duplicate_account_ids"] = sorted(accounts_by_ip[row["ip"]] - {row["account_id"]})
+            row["preferred_account_id"] = gateway.preferred_accounts.get(row["ip"])
             latest = latest_jobs.get(row["id"])
             row["replacement_status"] = (
                 {
@@ -479,8 +506,10 @@ def create_app(config: Config | None = None, gateway: Gateway | None = None, lif
             account = Account(**body.model_dump(exclude={"api_key"}))
             provider = gateway.provider_factory(account, body.api_key, gateway.client)
             try:
+                if hasattr(provider, "verify_inventory_plan"):
+                    provider.verified_plan_id = await provider.verify_inventory_plan()
                 await provider.list_nodes()
-            except ProviderError:
+            except (ProviderError, ValueError, KeyError, TypeError):
                 raise GatewayError("ACCOUNT_VALIDATION_FAILED", "API Key 或套餐验证失败", 400) from None
             await gateway.save_account(account, body.api_key)
 
@@ -626,6 +655,39 @@ def create_app(config: Config | None = None, gateway: Gateway | None = None, lif
             lambda: gateway.rotate(binding_id, body.mode, body.new_session_id, body.expected_generation),
         )
 
+    @app.get(prefix + "/bindings/{binding_id}/recovery", dependencies=[Depends(auth)])
+    async def recovery_preview(binding_id: str):
+        return gateway.recovery_preview(binding_id)
+
+    @app.post(prefix + "/bindings/{binding_id}/recovery", dependencies=[Depends(auth)])
+    async def recover_exit(binding_id: str, body: RecoverExit, request: Request):
+        return await operate(
+            request,
+            "binding_recovery",
+            body.model_dump(),
+            lambda: gateway.recover_exit(binding_id, body.expected_generation, body.node_id, body.transfer),
+        )
+
+    @app.post(prefix + "/nodes/{node_id}/prefer-account", dependencies=[Depends(auth)])
+    async def prefer_exit_account(node_id: str, request: Request):
+        return await operate(
+            request, "inventory_preference", {}, lambda: gateway.prefer_exit_account(node_id)
+        )
+
+    @app.post(prefix + "/accounts/{account_id}/confirm-inventory", dependencies=[Depends(auth)])
+    async def confirm_inventory(account_id: str, body: InventoryConfirmation, request: Request):
+        async def action():
+            review = gateway.inventory_reviews.get(account_id)
+            if not review or review["checked_at"] != body.checked_at:
+                raise GatewayError("VERSION_CONFLICT", "库存核对已变化，请重新查看")
+            result = await gateway.sync_account(account_id, confirmation=review)
+            if result is None:
+                raise GatewayError("ACCOUNT_BUSY", "请先核对账号的在途任务")
+            await gateway.sync_usage(account_id, force=True)
+            return result
+
+        return await operate(request, "inventory_confirmation", body.model_dump(), action)
+
     @app.post(prefix + "/rotate/{worker_id}", dependencies=[Depends(auth)])
     async def rotate_worker(worker_id: str, body: Rotation, request: Request, group_id: str = "default"):
         prefix = "owner" if group_id == "default" else f"owner:group:{group_id}"
@@ -717,6 +779,7 @@ def create_app(config: Config | None = None, gateway: Gateway | None = None, lif
     @app.get(prefix + "/settings", dependencies=[Depends(auth)])
     async def settings():
         return {
+            "background_status": gateway.background_status,
             "values": {
                 **gateway.settings.public(),
                 "probe_enabled": config.probe_enabled,
@@ -741,7 +804,7 @@ def create_app(config: Config | None = None, gateway: Gateway | None = None, lif
                 "tunnel_idle_timeout": 0,
                 "session_expires": False,
                 "fault_failover": "由质量组决定，默认关闭",
-                "version": "0.2.17",
+                "version": "0.2.18",
             },
         }
 

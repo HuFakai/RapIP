@@ -43,6 +43,12 @@ const columns = [
 ] as const;
 export function Nodes({ notify }: { notify: (v: string) => void }) {
   const initial = new URLSearchParams(location.hash.split("?")[1]);
+  const [view, setView] = useState(
+    initial.get("view") ?? (initial.has("account_id") ? "accounts" : "exits"),
+  );
+  const [conflicts, setConflicts] = useState(
+    initial.get("conflicts") === "true",
+  );
   const [account, setAccount] = useState(initial.get("account_id") ?? ""),
     [group, setGroup] = useState(initial.get("group_id") ?? ""),
     [state, setState] = useState(initial.get("state") ?? ""),
@@ -114,6 +120,8 @@ export function Nodes({ notify }: { notify: (v: string) => void }) {
       "#nodes?" +
         queryString({
           account_id: account,
+          view,
+          conflicts: conflicts || undefined,
           group_id: group,
           state,
           quality,
@@ -125,11 +133,26 @@ export function Nodes({ notify }: { notify: (v: string) => void }) {
           page_size: size,
         }),
     );
-  }, [account, group, state, quality, country, q, sort, direction, page, size]);
+  }, [
+    account,
+    group,
+    state,
+    quality,
+    country,
+    q,
+    sort,
+    direction,
+    page,
+    size,
+    view,
+    conflicts,
+  ]);
   const query = useQuery<Paged<NodeData>>(
     "/nodes?" +
       queryString({
         account_id: account,
+        view,
+        conflicts: conflicts || undefined,
         group_id: group,
         state,
         quality,
@@ -222,6 +245,30 @@ export function Nodes({ notify }: { notify: (v: string) => void }) {
         }}
       >
         <div className="ops-filter-row">
+          <select
+            aria-label="资源视图"
+            value={view}
+            onChange={(e) => {
+              setView(e.target.value);
+              setPage(1);
+              setChecked([]);
+            }}
+          >
+            <option value="exits">按独立 IP 查看</option>
+            <option value="accounts">按账号记录查看</option>
+          </select>
+          <label className="ops-check">
+            <input
+              type="checkbox"
+              checked={conflicts}
+              onChange={(e) => {
+                setConflicts(e.target.checked);
+                setPage(1);
+                setChecked([]);
+              }}
+            />
+            仅共享出口
+          </label>
           <div className="ops-search">
             <Search size={13} />
             <input
@@ -461,6 +508,40 @@ export function Nodes({ notify }: { notify: (v: string) => void }) {
                       ))}
                     </small>
                   )}
+                  {n.preferred_account_id === n.account_id && (
+                    <small>首选账号</small>
+                  )}
+                  {view === "accounts" &&
+                    !!n.duplicate_account_ids?.length &&
+                    !n.binding_id &&
+                    ["FRESH", "QUARANTINED"].includes(n.state) &&
+                    n.preferred_account_id !== n.account_id && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        disabled={!!busy}
+                        onClick={async () => {
+                          if (
+                            !window.confirm(
+                              `将 ${n.ip} 的后续分配优先交给此账号？现有资源将重新检查。`,
+                            )
+                          )
+                            return;
+                          setBusy(n.id);
+                          try {
+                            await operation(`/nodes/${n.id}/prefer-account`);
+                            notify("已保存首选账号");
+                          } catch (e) {
+                            notify((e as Error).message);
+                          } finally {
+                            setBusy("");
+                          }
+                        }}
+                      >
+                        设为首选
+                      </Button>
+                    )}
                 </td>
                 {has("group") && (
                   <td className="node-resource-group">
